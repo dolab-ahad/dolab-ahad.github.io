@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="دولاب عهد">
+<meta name="theme-color" content="#4A2545">
+<link rel="apple-touch-icon" id="icon">
+<title>دولاب عهد</title>
+<link href="https://fonts.googleapis.com/css2?family=Reem+Kufi:wght@600&family=Tajawal:wght@400;700&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#EDE9F0;--ink:#2A1E30;--plum:#4A2545;--line:#CFC5D4}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px Tajawal,sans-serif;padding-bottom:calc(96px + env(safe-area-inset-bottom))}
+header{background:var(--plum);color:#fff;padding:calc(16px + env(safe-area-inset-top)) 16px 14px}
+h1{margin:0;font:600 30px 'Reem Kufi',sans-serif}
+nav{display:flex;gap:8px;overflow-x:auto;padding:12px 16px;border-bottom:4px solid var(--line)}
+button,select,.add{font:inherit;border:1px solid var(--line);background:#fff;color:var(--ink);border-radius:8px;padding:8px 14px;white-space:nowrap}
+nav button.on{background:var(--plum);color:#fff;border-color:var(--plum)}
+#grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(105px,1fr));gap:8px;padding:12px}
+#grid button{padding:4px;aspect-ratio:3/4}
+#grid img{width:100%;height:100%;object-fit:contain}
+#empty{text-align:center;padding:40px 24px}
+footer{position:fixed;bottom:0;inset-inline:0;background:#fff;border-top:1px solid var(--line);padding:12px 16px calc(12px + env(safe-area-inset-bottom));display:flex;gap:8px}
+.add{flex:1;background:var(--plum);color:#fff;text-align:center;font-weight:700}
+#progress{padding:12px 16px 0}
+progress{width:100%;accent-color:var(--plum)}
+dialog{border:0;border-radius:12px;width:min(92vw,420px);padding:12px}
+dialog img{width:100%;max-height:55vh;object-fit:contain;background:#fff;border:1px solid var(--line)}
+dialog div{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}
+input[type=range]{width:100%;accent-color:var(--plum)}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<header><h1>دولاب عهد</h1></header>
+<nav id="chips"></nav>
+<div id="progress" hidden><span id="status"></span><progress id="bar"></progress></div>
+<main id="grid"></main>
+<p id="empty" hidden>ما فيه قطع هنا. اختاري التصنيف تحت وأضيفي صورك.</p>
+<footer>
+  <select id="cat" aria-label="التصنيف"></select>
+  <label class="add">أضيفي صور<input id="files" type="file" accept="image/*" multiple hidden></label>
+</footer>
+
+<dialog id="dlg">
+  <img id="preview" alt="القطعة">
+  <label>قوة القص <input id="tol" type="range" min="10" max="120"></label>
+  <div>
+    <select id="editCat" aria-label="تصنيف القطعة"></select>
+    <button id="save">احفظي</button>
+    <button id="del">احذفي</button>
+    <button id="close">سكّري</button>
+  </div>
+</dialog>
+
+<script>
+const CATS = ['عبايات','نعالات','شنط','إكسسوارات','بلايز','بناطيل'];
+const $ = id => document.getElementById(id);
+let db, filter = 'الكل', current, urls = [];
+
+/* ===== التخزين على الجهاز (IndexedDB) ===== */
+function openDB(){
+  return new Promise((ok, no) => {
+    const r = indexedDB.open('dolab', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('items', {keyPath:'id', autoIncrement:true});
+    r.onsuccess = () => ok(r.result);
+    r.onerror = () => no(r.error);
+  });
+}
+function store(mode, action){
+  return new Promise((ok, no) => {
+    const t = db.transaction('items', mode);
+    const req = action(t.objectStore('items'));
+    t.oncomplete = () => ok(req.result);
+    t.onerror = t.onabort = () => no(t.error);
+  });
+}
+
+/* ===== معالجة الصور ===== */
+async function loadImage(blob){
+  const url = URL.createObjectURL(blob);
+  const img = new Image();
+  img.src = url;
+  try { await img.decode(); } finally { URL.revokeObjectURL(url); }
+  return img;
+}
+async function toCanvas(blob, max = 1000){
+  const img = await loadImage(blob);
+  const k = Math.min(1, max / Math.max(img.width, img.height));
+  const c = document.createElement('canvas');
+  c.width = Math.round(img.width * k);
+  c.height = Math.round(img.height * k);
+  const x = c.getContext('2d', {willReadFrequently:true});
+  x.fillStyle = '#fff';
+  x.fillRect(0, 0, c.width, c.height);
+  x.drawImage(img, 0, 0, c.width, c.height);
+  return c;
+}
+const toBlob = c => new Promise(ok => c.toBlob(ok, 'image/jpeg', 0.88));
+
+/* نعبّي من الأطراف للداخل: أي بكسل قريب من لون الخلفية يصير أبيض */
+async function whiten(blob, tol){
+  const c = await toCanvas(blob);
+  const x = c.getContext('2d');
+  const {width:w, height:h} = c;
+  const data = x.getImageData(0, 0, w, h);
+  const p = data.data;
+
+  const edge = [];
+  for (let i = 0; i < w; i++) edge.push(i, (h-1)*w + i);
+  for (let j = 0; j < h; j++) edge.push(j*w, j*w + w-1);
+
+  // لون الخلفية = وسيط ألوان الأطراف
+  const bg = [0,1,2].map(ch =>
+    edge.map(i => p[i*4+ch]).sort((a,b) => a-b)[edge.length >> 1]);
+
+  const seen = new Uint8Array(w*h);
+  const stack = [];
+  const visit = i => {
+    if (seen[i]) return;
+    const d = Math.hypot(p[i*4]-bg[0], p[i*4+1]-bg[1], p[i*4+2]-bg[2]);
+    if (d <= tol) { seen[i] = 1; stack.push(i); }
+  };
+  edge.forEach(visit);
+  while (stack.length) {
+    const i = stack.pop(), col = i % w;
+    if (col > 0) visit(i-1);
+    if (col < w-1) visit(i+1);
+    if (i >= w) visit(i-w);
+    if (i < w*(h-1)) visit(i+w);
+  }
+  for (let i = 0; i < w*h; i++)
+    if (seen[i]) p[i*4] = p[i*4+1] = p[i*4+2] = 255;
+  x.putImageData(data, 0, 0);
+  return toBlob(c);
+}
+
+/* ===== الواجهة ===== */
+async function render(){
+  const items = (await store('readonly', s => s.getAll()))
+    .filter(it => filter === 'الكل' || it.cat === filter).reverse();
+  urls.forEach(URL.revokeObjectURL);
+  urls = [];
+  $('grid').replaceChildren(...items.map(it => {
+    const b = document.createElement('button');
+    const img = new Image();
+    img.src = URL.createObjectURL(it.image);
+    urls.push(img.src);
+    img.alt = it.cat;
+    b.append(img);
+    b.onclick = () => openItem(it);
+    return b;
+  }));
+  $('empty').hidden = items.length > 0;
+  $('chips').replaceChildren(...['الكل', ...CATS].map(name => {
+    const b = document.createElement('button');
+    b.textContent = name;
+    b.className = name === filter ? 'on' : '';
+    b.onclick = () => {
+      filter = name;
+      if (name !== 'الكل') $('cat').value = name;
+      render();
+    };
+    return b;
+  }));
+}
+
+/* وحدة ورا الثانية عشان ما تمتلي ذاكرة الجوال */
+$('files').onchange = async e => {
+  const files = [...e.target.files];
+  if (!files.length) return;
+  const cat = $('cat').value;
+  e.target.disabled = true;
+  $('progress').hidden = false;
+  $('bar').max = files.length;
+  let failed = 0;
+  for (let i = 0; i < files.length; i++) {
+    $('status').textContent = `نعالج ${i+1} من ${files.length}`;
+    $('bar').value = i;
+    await new Promise(r => setTimeout(r, 30)); // نعطي الشاشة فرصة تتحدث
+    try {
+      const original = await toBlob(await toCanvas(files[i]));
+      const image = await whiten(original, 45);
+      await store('readwrite', s => s.add({cat, original, image, tol:45}));
+    } catch (err) { console.error(err); failed++; }
+  }
+  e.target.value = '';
+  e.target.disabled = false;
+  $('bar').value = files.length;
+  $('status').textContent = failed ? `ما انحفظت ${failed} صور. جربي ترفعينها مرة ثانية.` : 'خلصنا';
+  setTimeout(() => $('progress').hidden = true, failed ? 6000 : 1500);
+  render();
+};
+
+let previewUrl;
+function show(blob){
+  URL.revokeObjectURL(previewUrl);
+  $('preview').src = previewUrl = URL.createObjectURL(blob);
+}
+function openItem(it){
+  current = {...it};
+  show(it.image);
+  $('tol').value = it.tol;
+  $('editCat').value = it.cat;
+  $('dlg').showModal();
+}
+$('tol').onchange = async () => {
+  const item = current, tol = +$('tol').value;
+  const image = await whiten(item.original, tol);
+  if (item !== current || tol !== +$('tol').value) return;
+  Object.assign(item, {image, tol});
+  show(image);
+};
+$('save').onclick = async () => {
+  current.cat = $('editCat').value;
+  await store('readwrite', s => s.put(current));
+  $('dlg').close();
+  render();
+};
+$('del').onclick = async () => {
+  if (!confirm('أحذف القطعة؟')) return;
+  await store('readwrite', s => s.delete(current.id));
+  $('dlg').close();
+  render();
+};
+$('close').onclick = () => $('dlg').close();
+
+function makeIcon(){
+  const c = document.createElement('canvas');
+  c.width = c.height = 180;
+  const x = c.getContext('2d');
+  x.fillStyle = '#4A2545';
+  x.fillRect(0, 0, 180, 180);
+  x.fillStyle = '#fff';
+  x.font = 'bold 96px sans-serif';
+  x.textAlign = 'center';
+  x.textBaseline = 'middle';
+  x.fillText('ع', 90, 82);
+  $('icon').href = c.toDataURL();
+}
+
+(async () => {
+  makeIcon();
+  for (const id of ['cat','editCat']) CATS.forEach(n => $(id).add(new Option(n)));
+  try {
+    db = await openDB();
+    navigator.storage?.persist?.();
+    await render();
+  } catch (err) {
+    $('empty').hidden = false;
+    $('empty').textContent = 'المتصفح ما سمح بالحفظ. لا تستخدمين التصفح الخاص.';
+  }
+})();
+</script>
+</body>
+</html>
